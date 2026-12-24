@@ -8,6 +8,16 @@ if (typeof window.saveAppUserData !== 'function') window.saveAppUserData = async
   return window.VibeRuntime ? window.VibeRuntime.storage.set(aid, k, v) : false;
 };
 
+function isBisikletStandalone() {
+  if (typeof window !== 'undefined' && window.__VIBE_STANDALONE__ === true) return true;
+  if (typeof window !== 'undefined' && window.VibeRuntime && window.VibeRuntime.isStandalone === true) return true;
+  try {
+    const h = (window.location && window.location.hostname) || '';
+    const p = (window.location && window.location.protocol) || '';
+    return p === 'file:' || h.endsWith('.github.io');
+  } catch (_) { return false; }
+}
+
 let bikeMap = null;
 // XSS Prevention: HTML escape utility
 function escapeHtml(str) {
@@ -38,8 +48,22 @@ function escapeHtml(str) {
 
         async function loadNetworks() {
           try {
-            const res = await fetch('/api/bisiklet/networks');
-            const data = await res.json();
+            let data;
+            if (isBisikletStandalone()) {
+              const res = await fetch('https://api.citybik.es/v2/networks?fields=id,name,city,country,location');
+              if (!res.ok) throw new Error('CityBikes ağ listesi alınamadı');
+              const raw = await res.json();
+              const formatted = (raw.networks || []).map(n => ({
+                id: n.id, name: n.name, city: (n.location && n.location.city) || n.name,
+                country: (n.location && n.location.country) || '',
+                latitude: (n.location && n.location.latitude) || 0,
+                longitude: (n.location && n.location.longitude) || 0
+              })).filter(n => n.id && n.latitude !== 0);
+              data = { success: true, count: formatted.length, networks: formatted };
+            } else {
+              const res = await fetch('/api/bisiklet/networks');
+              data = await res.json();
+            }
             if (!data.success) throw new Error(data.error);
 
             allNetworks = data.networks || [];
@@ -48,9 +72,9 @@ function escapeHtml(str) {
             // Şehir adına göre sırala
             allNetworks.sort((a, b) => a.city.localeCompare(b.city));
 
-            select.innerHTML = allNetworks.map(n => `
-              <option value="${n.id}">${n.city} - ${n.name} (${n.country})</option>
-            `).join('');
+            window.vibeSetHTML(select, allNetworks.map(n => `
+              <option value="${escapeHtml(n.id)}">${escapeHtml(n.city)} - ${escapeHtml(n.name)} (${escapeHtml(n.country)})</option>
+            `).join(''));
 
             // Varsayılan: İstanbul İsbike veya ilk ağ
             const defaultNet = allNetworks.find(n => n.id === 'isbike' || n.city.toLowerCase().includes('istanbul')) || allNetworks[0];
@@ -59,7 +83,7 @@ function escapeHtml(str) {
               loadNetworkStations(defaultNet.id);
             }
           } catch(err) {
-            alert('Bisiklet şebekeleri yüklenemedi: ' + err.message);
+            (window.showToast ? window.showToast('Bisiklet şebekeleri yüklenemedi: ' + err.message) : console.warn('Bisiklet şebekeleri yüklenemedi: ' + err.message));
           }
         }
 
@@ -67,8 +91,32 @@ function escapeHtml(str) {
           document.getElementById('bike-net-status').innerText = 'Duraklar Yükleniyor...';
 
           try {
-            const res = await fetch(`/api/bisiklet/network/${encodeURIComponent(netId)}`);
-            const data = await res.json();
+            let data;
+            if (isBisikletStandalone()) {
+              const cleanId = String(netId || '').trim().toLowerCase().replace(/[^a-z0-9\-]/g, '').slice(0, 60);
+              const res = await fetch(`https://api.citybik.es/v2/networks/${encodeURIComponent(cleanId)}`);
+              if (!res.ok) throw new Error('Ağ istasyon verileri alınamadı');
+              const raw = await res.json();
+              const net = raw.network || {};
+              const stations = (net.stations || []).map(s => ({
+                id: s.id, name: s.name || 'İstasyon', emptySlots: s.empty_slots ?? null,
+                freeBikes: s.free_bikes ?? 0, latitude: s.latitude, longitude: s.longitude, timestamp: s.timestamp
+              }));
+              data = {
+                success: true,
+                network: {
+                  id: net.id, name: net.name, city: (net.location && net.location.city) || '',
+                  country: (net.location && net.location.country) || '',
+                  latitude: (net.location && net.location.latitude) || 0,
+                  longitude: (net.location && net.location.longitude) || 0
+                },
+                stationCount: stations.length,
+                stations
+              };
+            } else {
+              const res = await fetch(`/api/bisiklet/network/${encodeURIComponent(netId)}`);
+              data = await res.json();
+            }
             if (!data.success) throw new Error(data.error);
 
             currentStations = data.stations || [];
@@ -113,14 +161,14 @@ function escapeHtml(str) {
               else if (bikes <= 4) color = '#f59e0b'; // sarı
 
               const customIcon = L.divIcon({
-                html: `<div style="width: 18px; height: 18px; border-radius: 50%; background-color: ${color}; border: 2px solid #ffffff; box-shadow: 0 1px 3px rgba(0,0,0,0.3); display: flex; align-items: center; justify-content: center; color: white; font-size: 9px; font-weight: bold;">${bikes}</div>`,
+                html: `<div class="bike-station-dot" data-vibe-bg="${color}">${bikes}</div>`,
                 className: 'bike-station-marker',
                 iconSize: [18, 18]
               });
 
               const marker = L.marker([s.latitude, s.longitude], { icon: customIcon })
                 .addTo(bikeMap)
-                .bindPopup(`<strong>${s.name}</strong><br>Müsait: ${s.freeBikes}<br>🅿️ Boş Park: ${s.emptySlots || 0}`);
+                .bindPopup(`<strong>${escapeHtml(s.name)}</strong><br>Müsait: ${s.freeBikes}<br>🅿️ Boş Park: ${s.emptySlots || 0}`);
 
               marker.on('click', () => {
                 selectStation(s);
@@ -157,26 +205,31 @@ function escapeHtml(str) {
           document.getElementById('filtered-count').innerText = list.length;
 
           if (list.length === 0) {
-            box.innerHTML = '<div class="py-4 text-center text-mistral-stone">İstasyon bulunamadı.</div>';
+            window.vibeSetHTML(box, '<div class="py-4 text-center text-mistral-stone">İstasyon bulunamadı.</div>');
             return;
           }
 
-          box.innerHTML = list.slice(0, 30).map(s => `
-            <div onclick='selectStationAndCenter(${JSON.stringify(s)})' class="p-2.5 rounded-lg text-mistral-ink font-boldbg-mistral-cream-light hover:bg-mistral-cream border border-mistral-hairline cursor-pointer flex items-center justify-between transition">
-              <span class="font-medium text-mistral-ink truncate max-w-[170px]">${s.name}</span>
+          window.__renderedBikeStations = list.slice(0, 30);
+          window.vibeSetHTML(box, window.__renderedBikeStations.map((s, idx) => `
+            <div data-vibe-onclick="selectStationByIdx|n:${idx}" class="p-2.5 rounded-lg text-mistral-ink font-bold bg-mistral-cream-light hover:bg-mistral-cream border border-mistral-hairline cursor-pointer flex items-center justify-between transition">
+              <span class="font-medium text-mistral-ink truncate max-w-[170px]">${escapeHtml(s.name)}</span>
               <div class="flex items-center gap-1 text-[11px] font-bold">
                 <span class="text-emerald-700">${s.freeBikes}</span>
                 <span class="text-mistral-stone">•</span>
                 <span class="text-mistral-slate">🅿️ ${s.emptySlots || 0}</span>
               </div>
             </div>
-          `).join('');
+          `).join(''));
         }
 
         function selectStationAndCenter(s) {
           selectStation(s);
           centerOnSelectedStation();
         }
+        window.selectStationByIdx = function(idx) {
+          const s = (window.__renderedBikeStations || [])[idx];
+          if (s) selectStationAndCenter(s);
+        };
 
         function filterStationList() {
           const q = (document.getElementById('filter-station-input').value || '').trim().toLowerCase();
